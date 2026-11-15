@@ -1,0 +1,3 @@
+.certs/
+.claude/
+__pycache__/

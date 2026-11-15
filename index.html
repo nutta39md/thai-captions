@@ -1,0 +1,265 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#101214">
+<title>ฟังเสียง เป็นตัวหนังสือ</title>
+<style>
+  :root {
+    --bg: #101214;
+    --panel: #1b1e22;
+    --text: #f4f1e8;
+    --dim: #8d939b;
+    --accent: #ffd54a;
+    --ok: #5fd38a;
+    --bad: #ff7a70;
+    --size: 44px;
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    background: var(--bg);
+    color: var(--text);
+    font-family: "Noto Sans Thai", "Sarabun", "Thonburi", "Leelawadee UI", system-ui, sans-serif;
+    display: flex;
+    flex-direction: column;
+    -webkit-text-size-adjust: 100%;
+  }
+
+  #status {
+    flex: none;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 10px 20px;
+    padding-top: max(10px, env(safe-area-inset-top));
+    font-size: 18px;
+    color: var(--dim);
+  }
+  #dot {
+    width: 14px; height: 14px; border-radius: 50%;
+    background: var(--dim);
+    flex: none;
+  }
+  body.listening #dot { background: var(--ok); animation: pulse 1.6s ease-in-out infinite; }
+  body.error #dot { background: var(--bad); }
+  body.error #statusText { color: var(--bad); }
+  @keyframes pulse { 50% { opacity: .35; } }
+
+  #transcript {
+    flex: 1;
+    overflow-y: auto;
+    padding: 8px 24px 24px;
+    font-size: var(--size);
+    line-height: 1.55;
+    overflow-wrap: anywhere;
+    -webkit-overflow-scrolling: touch;
+  }
+  #transcript p { margin: 0 0 .45em; }
+  #transcript p.old { color: #c9c5ba; }
+  #interim { color: var(--accent); }
+  #hint { color: var(--dim); font-size: .6em; }
+
+  #bar {
+    flex: none;
+    display: flex;
+    gap: 10px;
+    padding: 12px 16px;
+    padding-bottom: max(12px, env(safe-area-inset-bottom));
+    background: var(--panel);
+  }
+  button {
+    font: inherit;
+    font-size: 22px;
+    font-weight: 600;
+    min-height: 64px;
+    min-width: 64px;
+    padding: 0 18px;
+    border: 0;
+    border-radius: 14px;
+    background: #2c3138;
+    color: var(--text);
+    touch-action: manipulation;
+  }
+  button:active { filter: brightness(1.3); }
+  #toggle { flex: 1; background: var(--accent); color: #1a1a1a; }
+  body.listening #toggle { background: #2c3138; color: var(--text); }
+</style>
+</head>
+<body>
+  <div id="status"><span id="dot"></span><span id="statusText">ยังไม่ได้ฟัง</span></div>
+
+  <div id="transcript" aria-live="polite">
+    <p id="hint">แตะปุ่ม “เริ่มฟัง” ด้านล่าง แล้วพูดได้เลย ตัวหนังสือจะขึ้นตรงนี้</p>
+    <p id="interim"></p>
+  </div>
+
+  <div id="bar">
+    <button id="toggle">เริ่มฟัง</button>
+    <button id="smaller" aria-label="ตัวหนังสือเล็กลง">ก−</button>
+    <button id="bigger" aria-label="ตัวหนังสือใหญ่ขึ้น">ก+</button>
+    <button id="clear">ล้าง</button>
+  </div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const transcript = $('transcript'), interimEl = $('interim'), hint = $('hint');
+  const statusText = $('statusText'), toggle = $('toggle');
+
+  // ---------- ขนาดตัวหนังสือ ----------
+  const SIZES = [28, 36, 44, 56, 68, 84, 104];
+  let sizeIdx = 2;
+  try {
+    const saved = parseInt(localStorage.getItem('sizeIdx'), 10);
+    if (saved >= 0 && saved < SIZES.length) sizeIdx = saved;
+  } catch (e) {}
+  function applySize() {
+    document.documentElement.style.setProperty('--size', SIZES[sizeIdx] + 'px');
+    try { localStorage.setItem('sizeIdx', sizeIdx); } catch (e) {}
+    scrollDown();
+  }
+  $('smaller').onclick = () => { if (sizeIdx > 0) sizeIdx--; applySize(); };
+  $('bigger').onclick = () => { if (sizeIdx < SIZES.length - 1) sizeIdx++; applySize(); };
+
+  // ---------- แสดงข้อความ ----------
+  const MAX_LINES = 300;
+  function scrollDown() { transcript.scrollTop = transcript.scrollHeight; }
+  function addLine(text) {
+    text = text.trim();
+    if (!text) return;
+    hint.hidden = true;
+    const prev = interimEl.previousElementSibling;
+    if (prev && prev !== hint) prev.classList.add('old');
+    const p = document.createElement('p');
+    p.textContent = text;
+    transcript.insertBefore(p, interimEl);
+    const lines = transcript.querySelectorAll('p:not(#hint):not(#interim)');
+    if (lines.length > MAX_LINES) lines[0].remove();
+    scrollDown();
+  }
+  function setInterim(text) {
+    interimEl.textContent = text;
+    if (text) hint.hidden = true;
+    scrollDown();
+  }
+  $('clear').onclick = () => {
+    transcript.querySelectorAll('p:not(#hint):not(#interim)').forEach((p) => p.remove());
+    setInterim('');
+    hint.hidden = false;
+  };
+
+  function setStatus(text, state) {
+    statusText.textContent = text;
+    document.body.classList.toggle('listening', state === 'listening');
+    document.body.classList.toggle('error', state === 'error');
+    toggle.textContent = wantListening ? 'หยุดฟัง' : 'เริ่มฟัง';
+  }
+
+  // ---------- กันจอดับ ----------
+  let wakeLock = null;
+  async function keepAwake() {
+    try {
+      if ('wakeLock' in navigator && !wakeLock) {
+        wakeLock = await navigator.wakeLock.request('screen');
+        wakeLock.addEventListener('release', () => { wakeLock = null; });
+      }
+    } catch (e) {}
+  }
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible' && wantListening) keepAwake();
+  });
+
+  // ---------- รู้จำเสียง ----------
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let rec = null;
+  let wantListening = false;
+  let startedAt = 0;
+  let quickEnds = 0;
+  let restartTimer = null;
+
+  if (!SR) {
+    setStatus('เบราว์เซอร์นี้ไม่รองรับการฟังเสียง — ใช้ Chrome บน Android/คอม หรือ Safari บน iPad', 'error');
+    toggle.disabled = true;
+    return;
+  }
+  if (!window.isSecureContext) {
+    setStatus('ต้องเปิดหน้านี้ผ่าน https:// จึงจะใช้ไมโครโฟนได้', 'error');
+  }
+
+  // Chrome บน Android ส่งผลลัพธ์ซ้ำซ้อนเมื่อใช้ continuous จึงฟังทีละประโยคแล้วเริ่มใหม่เอง
+  const isAndroid = /Android/i.test(navigator.userAgent);
+
+  function start() {
+    clearTimeout(restartTimer);
+    rec = new SR();
+    rec.lang = 'th-TH';
+    rec.interimResults = true;
+    rec.continuous = !isAndroid;
+    rec.maxAlternatives = 1;
+
+    rec.onstart = () => { startedAt = Date.now(); setStatus('กำลังฟัง…', 'listening'); };
+
+    rec.onresult = (e) => {
+      let interim = '';
+      for (let i = e.resultIndex; i < e.results.length; i++) {
+        const r = e.results[i];
+        if (r.isFinal) addLine(r[0].transcript);
+        else interim += r[0].transcript;
+      }
+      setInterim(interim);
+    };
+
+    rec.onerror = (e) => {
+      if (e.error === 'no-speech' || e.error === 'aborted') return; // เงียบเฉย ๆ ปล่อยให้เริ่มใหม่เอง
+      if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
+        wantListening = false;
+        setStatus('ยังไม่ได้อนุญาตให้ใช้ไมโครโฟน — อนุญาตในการตั้งค่าเบราว์เซอร์แล้วแตะ “เริ่มฟัง” อีกครั้ง', 'error');
+      } else if (e.error === 'network') {
+        setStatus('ต่ออินเทอร์เน็ตไม่ได้ กำลังลองใหม่…', 'error');
+      } else if (e.error === 'audio-capture') {
+        setStatus('หาไมโครโฟนไม่เจอ', 'error');
+      } else if (e.error === 'language-not-supported') {
+        wantListening = false;
+        setStatus('เครื่องนี้ยังไม่รองรับภาษาไทย', 'error');
+      } else {
+        setStatus('เกิดข้อผิดพลาด: ' + e.error, 'error');
+      }
+    };
+
+    rec.onend = () => {
+      // บางเครื่องจบโดยไม่ส่งผลลัพธ์สุดท้าย เก็บข้อความที่ค้างไว้ไม่ให้หาย
+      if (interimEl.textContent) { addLine(interimEl.textContent); setInterim(''); }
+      if (!wantListening) { setStatus('หยุดฟังแล้ว'); return; }
+      // ถ้าจบเร็วติด ๆ กัน ให้หน่วงก่อนเริ่มใหม่ กันวนถี่เกินไป
+      quickEnds = (Date.now() - startedAt < 1500) ? quickEnds + 1 : 0;
+      const delay = Math.min(250 * Math.pow(2, quickEnds), 5000);
+      restartTimer = setTimeout(start, delay);
+    };
+
+    try { rec.start(); } catch (e) { restartTimer = setTimeout(start, 1000); }
+  }
+
+  function stop() {
+    wantListening = false;
+    clearTimeout(restartTimer);
+    if (rec) { try { rec.stop(); } catch (e) {} }
+    if (wakeLock) { wakeLock.release().catch(() => {}); }
+    setStatus('หยุดฟังแล้ว');
+  }
+
+  toggle.onclick = () => {
+    if (wantListening) { stop(); return; }
+    wantListening = true;
+    quickEnds = 0;
+    setStatus('กำลังเริ่ม…');
+    keepAwake();
+    start();
+  };
+
+  applySize();
+})();
+</script>
+</body>
+</html>
