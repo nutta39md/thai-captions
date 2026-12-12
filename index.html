@@ -353,93 +353,186 @@
   }
 
   // ---------- โหมดออฟไลน์: Paxa PoopeyASR ในเครื่อง ----------
-  let paxa = null;        // Promise<Recognizer>
-  let listening = null;   // ผลของ model.listen()
-  let offlineRun = 0;     // นับรอบ กันผลจากรอบเก่ามาปนรอบใหม่
-  let lineFrom = 0;       // พยางค์แรกของบรรทัดที่ยังไม่ขึ้นเป็นบรรทัดถาวร
-  let tidy = null;
+  // ใช้ CPU เสมอ เพราะบางเครื่องเมื่อใช้การ์ดจอ (WebGPU) ได้อักษรเพี้ยน ลองการ์ดจอได้ด้วย ?gpu
+  const DEVICE = new URLSearchParams(location.search).has('gpu') ? undefined : 'cpu';
+  const RATE = 16000;
   const PAUSE_S = 1.0;    // เงียบนานเท่านี้ขึ้นบรรทัดใหม่
   const MAX_LINE_S = 12;  // บรรทัดยาวเกินนี้ ตัดที่จุดเว้นยาวที่สุด
+  // งานของสตรีมโตตามความยาวที่ฟังมา จึงเริ่มสตรีมใหม่ที่จุดเงียบเมื่อยาวเกินนี้ กันเครื่องช้าลงเรื่อย ๆ
+  const ROTATE_S = 20;
+  const RING_S = 20;      // เก็บเสียงย้อนหลังไว้ป้อนสตรีมใหม่
+  const BEHIND_S = 4;     // ประมวลผลตามหลังเสียงจริงเกินนี้ แจ้งว่าเครื่องช้าไม่ทัน
+
+  let paxa = null;        // Promise<Recognizer>
+  let paxaModel = null;
+  let tidy = null;
+  let micModule = null;
+  let offlineRun = 0;     // นับรอบ กันผลจากรอบเก่ามาปนรอบใหม่
+  let mic = null;         // { context, media, stop }
+  let cur = null;         // สตรีมที่ใช้อยู่ { live, base: ตัวอย่างเสียงแรกของสตรีม, lineFrom, last }
+  let heard = 0;          // จำนวนตัวอย่างเสียงที่รับจากไมค์ในรอบนี้
+  let ring = [];          // [{ at, wav }] เสียงย้อนหลัง
+  let pending = 0;        // ชิ้นเสียง 100 ms ที่ส่งไปถอดแล้วแต่ยังไม่ได้ผล
+  let behind = false;
 
   function loadPaxa() {
     if (!paxa) {
-      paxa = Promise.all([import(PAXA + 'index.js'), import(PAXA + 'subtitles.js')])
-        .then(([lib, sub]) => { tidy = sub.tidy; return lib.load(); })
+      paxa = Promise.all([import(PAXA + 'index.js'), import(PAXA + 'subtitles.js'), import(PAXA + 'microphone.js')])
+        .then(([lib, sub, m]) => { tidy = sub.tidy; micModule = m; return lib.load({ device: DEVICE }); })
+        .then((model) => (paxaModel = model))
         .catch((e) => { paxa = null; throw e; });
     }
     return paxa;
   }
 
+  function openStream(base) {
+    return { live: paxaModel.stream({ boost: BOOST.length ? BOOST : undefined }), base, lineFrom: 0, last: null };
+  }
+
+  function feed(s, wav) {
+    pending++;
+    s.live.feed(wav).then((t) => {
+      pending = Math.max(0, pending - 1);
+      showLag();
+      if (s === cur && t !== s.last) { s.last = t; showOffline(t, s, false); }
+    }, (e) => {
+      pending = Math.max(0, pending - 1);
+      if (s === cur) offlineFailed(offlineRun, e);
+    });
+    showLag();
+  }
+
+  function showLag() {
+    const lag = pending * 0.1;
+    if (!behind && lag > BEHIND_S) {
+      behind = true;
+      setStatus('เครื่องนี้ประมวลผลไม่ทัน ตัวหนังสือจะช้ากว่าเสียงพูด', 'error');
+    } else if (behind && lag < 1) {
+      behind = false;
+      setStatus('กำลังฟัง (ออฟไลน์)…', 'listening');
+    }
+  }
+
+  function onSamples(run, wav) {
+    if (run !== offlineRun || !cur) return;
+    ring.push({ at: heard, wav });
+    heard += wav.length;
+    while (ring.length && ring[0].at + ring[0].wav.length < heard - RING_S * RATE) ring.shift();
+    feed(cur, wav);
+  }
+
+  // เริ่มสตรีมใหม่ตั้งแต่วินาที t0 ของสตรีม s โดยป้อนเสียงย้อนหลังจากจุดนั้น
+  function rotate(s, t0) {
+    const from = Math.max(s.base + Math.floor(t0 * RATE), ring.length ? ring[0].at : heard);
+    const parts = ring.filter((r) => r.at + r.wav.length > from)
+      .map((r) => (r.at < from ? r.wav.subarray(from - r.at) : r.wav));
+    const wav = new Float32Array(parts.reduce((n, p) => n + p.length, 0));
+    let at = 0;
+    for (const p of parts) { wav.set(p, at); at += p.length; }
+    s.live.close();
+    cur = openStream(from);
+    if (wav.length) feed(cur, wav);
+  }
+
   // พยางค์ที่ถอดแล้ว -> บรรทัด: ตัดเมื่อเงียบนาน หรือบรรทัดยาวเกิน
-  function showOffline(result) {
+  function showOffline(result, s, final) {
     const syl = tidy(result.syllables);
     const gap = (i) => Math.max(0, syl[i].start - syl[i - 1].end) + Math.max(0, syl[i].end - syl[i].start - 0.35);
-    const join = (a, b) => syl.slice(a, b).map((s) => s.text).join('');
-    if (lineFrom > syl.length) lineFrom = syl.length;
+    const join = (a, b) => syl.slice(a, b).map((x) => x.text).join('');
+    if (s.lineFrom > syl.length) s.lineFrom = syl.length;
     // พยางค์สุดท้ายยังอาจถูกจัดใหม่ จึงตัดบรรทัดได้ไม่เกินพยางค์ก่อนสุดท้าย
-    for (let i = lineFrom + 1; i < syl.length - 1; i++) {
+    for (let i = s.lineFrom + 1; i < syl.length - 1; i++) {
       let cut = -1;
-      if (gap(i) >= PAUSE_S) cut = i;
-      else if (syl[i].end - syl[lineFrom].start > MAX_LINE_S) {
-        cut = lineFrom + 1;
-        for (let j = lineFrom + 2; j <= i; j++) if (gap(j) > gap(cut)) cut = j;
+      const pause = gap(i) >= PAUSE_S;
+      if (pause) cut = i;
+      else if (syl[i].end - syl[s.lineFrom].start > MAX_LINE_S) {
+        cut = s.lineFrom + 1;
+        for (let j = s.lineFrom + 2; j <= i; j++) if (gap(j) > gap(cut)) cut = j;
       }
-      if (cut > lineFrom) {
-        addLine(join(lineFrom, cut));
-        lineFrom = cut;
+      if (cut > s.lineFrom) {
+        addLine(join(s.lineFrom, cut));
+        s.lineFrom = cut;
         i = cut;
+        if (pause && !final && syl[cut].start > ROTATE_S) {
+          // จุดเงียบอยู่ก่อนเสียงของพยางค์ถัดไป ซึ่งอยู่ราวท้ายช่วงเวลาของพยางค์นั้น
+          setInterim(join(cut, syl.length));
+          rotate(s, Math.max(syl[cut - 1].end, syl[cut].end - 0.6));
+          return;
+        }
       }
     }
-    setInterim(join(lineFrom, syl.length));
+    setInterim(join(s.lineFrom, syl.length));
+  }
+
+  function releaseMic(m) {
+    if (!m) return Promise.resolve();
+    return m.stop().catch(() => {}).then(() => m.media.getTracks().forEach((t) => t.stop()));
+  }
+
+  function offlineFailed(run, e) {
+    if (run !== offlineRun) return;
+    if (e) console.error(e);
+    offlineRun++;
+    const s = cur, m = mic;
+    cur = null; mic = null;
+    if (s) s.live.close();
+    releaseMic(m);
+    flushInterim();
+    setStatus('ไมโครโฟนหรือโมเดลขัดข้อง กำลังลองใหม่…', 'error');
+    setTimeout(() => { if (wantListening && engine === 'offline') startOffline(); }, 2000);
   }
 
   async function startOffline() {
     engine = 'offline';
     const run = ++offlineRun;
-    lineFrom = 0;
     setStatus('กำลังเตรียมโหมดออฟไลน์…');
+    // สร้างตอนกดปุ่ม เบราว์เซอร์จึงยอมให้เล่นเสียงได้
+    const context = new AudioContext();
+    let media = null;
     try {
-      const model = await loadPaxa();
-      if (run !== offlineRun || engine !== 'offline') return;
-      const l = await model.listen({
-        boost: BOOST.length ? BOOST : undefined,
-        onResult: (result) => { if (run === offlineRun) showOffline(result); },
-        onError: () => {
-          if (run !== offlineRun) return;
-          listening = null;
-          flushInterim();
-          setStatus('ไมโครโฟนหรือโมเดลขัดข้อง กำลังลองใหม่…', 'error');
-          setTimeout(() => { if (run === offlineRun && engine === 'offline') startOffline(); }, 2000);
-        },
-      });
-      if (run !== offlineRun || engine !== 'offline') { l.stop().catch(() => {}); return; }
-      listening = l;
+      media = await navigator.mediaDevices.getUserMedia({ audio: true });
+      await loadPaxa();
+      if (run !== offlineRun || engine !== 'offline') throw null;
+      heard = 0; ring = []; pending = 0; behind = false;
+      cur = openStream(0);
+      const stop = await micModule.microphone(context, media, (wav) => onSamples(run, wav));
+      if (run !== offlineRun) {
+        releaseMic({ context, media, stop });
+        if (cur) { cur.live.close(); cur = null; }
+        return;
+      }
+      mic = { context, media, stop };
+      for (const t of media.getAudioTracks()) t.addEventListener('ended', () => offlineFailed(run));
       setStatus('กำลังฟัง (ออฟไลน์)…', 'listening');
     } catch (e) {
+      if (media) media.getTracks().forEach((t) => t.stop());
+      context.close().catch(() => {});
       if (run !== offlineRun) return;
+      cur = null;
       engine = null;
+      wantListening = false;
       if (e && e.name === 'NotAllowedError') {
-        wantListening = false;
         setStatus('ยังไม่ได้อนุญาตให้ใช้ไมโครโฟน — อนุญาตในการตั้งค่าเบราว์เซอร์แล้วแตะ “เริ่มฟัง” อีกครั้ง', 'error');
       } else if (!navigator.onLine && !offlineReady) {
-        wantListening = false;
         setStatus('ยังไม่ได้ดาวน์โหลดโหมดออฟไลน์ — ต่อเน็ตแล้วเปิดหน้านี้ใหม่ 1 ครั้ง', 'error');
       } else {
-        wantListening = false;
         setStatus('เปิดโหมดออฟไลน์ไม่ได้ — แตะ “เริ่มฟัง” อีกครั้ง', 'error');
       }
-      console.error(e);
+      if (e) console.error(e);
     }
   }
 
   async function stopOffline() {
+    // ปล่อยไมค์ก่อน เสียงชิ้นสุดท้ายจะได้เข้าสตรีม แล้วจึงขอผลทั้งหมด
+    const m = mic;
+    mic = null;
+    await releaseMic(m);
+    const s = cur;
+    cur = null;
     offlineRun++;
-    const l = listening;
-    listening = null;
-    if (!l) return;
-    try {
-      showOffline(await l.stop());
-    } catch (e) {}
+    behind = false;
+    if (!s) return;
+    try { showOffline(await s.live.finish(), s, true); } catch (e) {}
   }
 
   // ดาวน์โหลดโมเดลเก็บไว้ล่วงหน้า (ครั้งแรกครั้งเดียว ~57 MB) จะได้ใช้ได้ทันทีเมื่อเน็ตหลุด
