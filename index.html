@@ -4,6 +4,8 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="theme-color" content="#101214">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
 <title>ฟังเสียง เป็นตัวหนังสือ</title>
 <style>
   :root {
@@ -46,6 +48,7 @@
   body.error #dot { background: var(--bad); }
   body.error #statusText { color: var(--bad); }
   @keyframes pulse { 50% { opacity: .35; } }
+  #offline { margin-left: auto; font-size: 15px; text-align: right; }
 
   #transcript {
     flex: 1;
@@ -60,6 +63,8 @@
   #transcript p.old { color: #c9c5ba; }
   #interim { color: var(--accent); }
   #hint { color: var(--dim); font-size: .6em; }
+  #hint small { display: block; margin-top: 1em; font-size: .6em; }
+  #hint a { color: inherit; }
 
   #bar {
     flex: none;
@@ -85,18 +90,26 @@
   button:active { filter: brightness(1.3); }
   #toggle { flex: 1; background: var(--accent); color: #1a1a1a; }
   body.listening #toggle { background: #2c3138; color: var(--text); }
+  #mode { font-size: 18px; line-height: 1.2; white-space: pre-line; }
+  @media (max-width: 560px) {
+    #bar { gap: 6px; padding-left: 8px; padding-right: 8px; }
+    button { padding: 0 10px; min-width: 52px; font-size: 19px; }
+    #mode { font-size: 15px; }
+  }
 </style>
 </head>
 <body>
-  <div id="status"><span id="dot"></span><span id="statusText">ยังไม่ได้ฟัง</span></div>
+  <div id="status"><span id="dot"></span><span id="statusText">ยังไม่ได้ฟัง</span><span id="offline"></span></div>
 
   <div id="transcript" aria-live="polite">
-    <p id="hint">แตะปุ่ม “เริ่มฟัง” ด้านล่าง แล้วพูดได้เลย ตัวหนังสือจะขึ้นตรงนี้</p>
+    <p id="hint">แตะปุ่ม “เริ่มฟัง” ด้านล่าง แล้วพูดได้เลย ตัวหนังสือจะขึ้นตรงนี้
+      <small>โหมดออฟไลน์ใช้ <a href="https://paxalabs.com/models/paxa-poopeyasr" target="_blank" rel="noopener">Paxa PoopeyASR by Paxa Labs</a> (CC BY-SA 4.0)</small></p>
     <p id="interim"></p>
   </div>
 
   <div id="bar">
     <button id="toggle">เริ่มฟัง</button>
+    <button id="mode" aria-label="เปลี่ยนโหมด"></button>
     <button id="smaller" aria-label="ตัวหนังสือเล็กลง">ก−</button>
     <button id="bigger" aria-label="ตัวหนังสือใหญ่ขึ้น">ก+</button>
     <button id="clear">ล้าง</button>
@@ -106,18 +119,25 @@
 (() => {
   const $ = (id) => document.getElementById(id);
   const transcript = $('transcript'), interimEl = $('interim'), hint = $('hint');
-  const statusText = $('statusText'), toggle = $('toggle');
+  const statusText = $('statusText'), toggle = $('toggle'), modeBtn = $('mode'), offlineEl = $('offline');
+  const PAXA = './vendor/poopeyasr/';
+
+  // คำที่ใช้บ่อยในบ้าน เช่น ชื่อคน ให้โหมดออฟไลน์ถอดคำเหล่านี้แม่นขึ้น (ห้ามมีตัวเลข)
+  const BOOST = [];
+
+  const store = {
+    get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+    set(k, v) { try { localStorage.setItem(k, v); } catch (e) {} },
+  };
 
   // ---------- ขนาดตัวหนังสือ ----------
   const SIZES = [28, 36, 44, 56, 68, 84, 104];
   let sizeIdx = 2;
-  try {
-    const saved = parseInt(localStorage.getItem('sizeIdx'), 10);
-    if (saved >= 0 && saved < SIZES.length) sizeIdx = saved;
-  } catch (e) {}
+  const savedSize = parseInt(store.get('sizeIdx'), 10);
+  if (savedSize >= 0 && savedSize < SIZES.length) sizeIdx = savedSize;
   function applySize() {
     document.documentElement.style.setProperty('--size', SIZES[sizeIdx] + 'px');
-    try { localStorage.setItem('sizeIdx', sizeIdx); } catch (e) {}
+    store.set('sizeIdx', sizeIdx);
     scrollDown();
   }
   $('smaller').onclick = () => { if (sizeIdx > 0) sizeIdx--; applySize(); };
@@ -144,11 +164,17 @@
     if (text) hint.hidden = true;
     scrollDown();
   }
+  function flushInterim() {
+    if (interimEl.textContent) { addLine(interimEl.textContent); setInterim(''); }
+  }
   $('clear').onclick = () => {
     transcript.querySelectorAll('p:not(#hint):not(#interim)').forEach((p) => p.remove());
     setInterim('');
     hint.hidden = false;
   };
+
+  let wantListening = false;
+  let engine = null; // 'google' | 'offline' ระหว่างฟัง
 
   function setStatus(text, state) {
     statusText.textContent = text;
@@ -171,48 +197,79 @@
     if (document.visibilityState === 'visible' && wantListening) keepAwake();
   });
 
-  // ---------- รู้จำเสียง ----------
+  // ---------- เลือกโหมด ----------
+  // auto: ใช้ Google เมื่อมีเน็ต สลับไปออฟไลน์เองเมื่อเน็ตหลุด
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const MODES = { auto: 'โหมด\nอัตโนมัติ', google: 'โหมด\nออนไลน์', offline: 'โหมด\nออฟไลน์' };
+  let mode = MODES[store.get('mode')] ? store.get('mode') : 'auto';
+  if (!SR && mode === 'google') mode = 'offline';
+  function showMode() { modeBtn.textContent = MODES[mode]; }
+  modeBtn.onclick = () => {
+    const order = SR ? ['auto', 'google', 'offline'] : ['auto', 'offline'];
+    mode = order[(order.indexOf(mode) + 1) % order.length];
+    store.set('mode', mode);
+    showMode();
+    if (wantListening) switchTo(pickEngine());
+  };
+  function pickEngine() {
+    if (mode === 'google') return 'google';
+    if (mode === 'offline' || !SR || !navigator.onLine) return 'offline';
+    return 'google';
+  }
+
+  async function switchTo(next) {
+    if (!wantListening) return;
+    if (engine === next) return;
+    await stopEngine();
+    if (!wantListening) return;
+    if (next === 'google') startGoogle(); else startOffline();
+  }
+  async function stopEngine() {
+    const was = engine;
+    engine = null;
+    if (was === 'google') stopGoogle();
+    if (was === 'offline') await stopOffline();
+    flushInterim();
+  }
+
+  window.addEventListener('offline', () => { if (mode === 'auto') switchTo('offline'); });
+  window.addEventListener('online', () => { if (mode === 'auto' && SR) switchTo('google'); });
+
+  // ---------- โหมดออนไลน์: ระบบรู้จำเสียงของเบราว์เซอร์ ----------
   let rec = null;
-  let wantListening = false;
   let startedAt = 0;
   let quickEnds = 0;
   let restartTimer = null;
 
-  if (!SR) {
-    setStatus('เบราว์เซอร์นี้ไม่รองรับการฟังเสียง — ใช้ Chrome บน Android/คอม หรือ Safari บน iPad', 'error');
-    toggle.disabled = true;
-    return;
-  }
-  if (!window.isSecureContext) {
-    setStatus('ต้องเปิดหน้านี้ผ่าน https:// จึงจะใช้ไมโครโฟนได้', 'error');
-  }
-
   // Chrome บน Android ส่งผลลัพธ์ซ้ำซ้อนเมื่อใช้ continuous จึงฟังทีละประโยคแล้วเริ่มใหม่เอง
   const isAndroid = /Android/i.test(navigator.userAgent);
 
-  function start() {
+  function startGoogle() {
+    engine = 'google';
     clearTimeout(restartTimer);
-    rec = new SR();
-    rec.lang = 'th-TH';
-    rec.interimResults = true;
-    rec.continuous = !isAndroid;
-    rec.maxAlternatives = 1;
+    const r = rec = new SR();
+    r.lang = 'th-TH';
+    r.interimResults = true;
+    r.continuous = !isAndroid;
+    r.maxAlternatives = 1;
 
-    rec.onstart = () => { startedAt = Date.now(); setStatus('กำลังฟัง…', 'listening'); };
+    r.onstart = () => { startedAt = Date.now(); setStatus('กำลังฟัง (ออนไลน์)…', 'listening'); };
 
-    rec.onresult = (e) => {
+    r.onresult = (e) => {
+      if (rec !== r) return;
       let interim = '';
       for (let i = e.resultIndex; i < e.results.length; i++) {
-        const r = e.results[i];
-        if (r.isFinal) addLine(r[0].transcript);
-        else interim += r[0].transcript;
+        const res = e.results[i];
+        if (res.isFinal) addLine(res[0].transcript);
+        else interim += res[0].transcript;
       }
       setInterim(interim);
     };
 
-    rec.onerror = (e) => {
+    r.onerror = (e) => {
+      if (rec !== r) return;
       if (e.error === 'no-speech' || e.error === 'aborted') return; // เงียบเฉย ๆ ปล่อยให้เริ่มใหม่เอง
+      if (e.error === 'network' && mode === 'auto') { switchTo('offline'); return; }
       if (e.error === 'not-allowed' || e.error === 'service-not-allowed') {
         wantListening = false;
         setStatus('ยังไม่ได้อนุญาตให้ใช้ไมโครโฟน — อนุญาตในการตั้งค่าเบราว์เซอร์แล้วแตะ “เริ่มฟัง” อีกครั้ง', 'error');
@@ -228,37 +285,163 @@
       }
     };
 
-    rec.onend = () => {
+    r.onend = () => {
+      if (rec !== r) return;
       // บางเครื่องจบโดยไม่ส่งผลลัพธ์สุดท้าย เก็บข้อความที่ค้างไว้ไม่ให้หาย
-      if (interimEl.textContent) { addLine(interimEl.textContent); setInterim(''); }
-      if (!wantListening) { setStatus('หยุดฟังแล้ว'); return; }
+      flushInterim();
+      if (!wantListening) {
+        // ถ้าหยุดเพราะข้อผิดพลาด ให้ข้อความแจ้งเหตุค้างไว้
+        if (!document.body.classList.contains('error')) setStatus('หยุดฟังแล้ว');
+        else setStatus(statusText.textContent, 'error');
+        return;
+      }
       // ถ้าจบเร็วติด ๆ กัน ให้หน่วงก่อนเริ่มใหม่ กันวนถี่เกินไป
       quickEnds = (Date.now() - startedAt < 1500) ? quickEnds + 1 : 0;
       const delay = Math.min(250 * Math.pow(2, quickEnds), 5000);
-      restartTimer = setTimeout(start, delay);
+      restartTimer = setTimeout(() => { if (engine === 'google' && rec === r) startGoogle(); }, delay);
     };
 
-    try { rec.start(); } catch (e) { restartTimer = setTimeout(start, 1000); }
+    try { r.start(); } catch (e) { restartTimer = setTimeout(startGoogle, 1000); }
   }
 
-  function stop() {
-    wantListening = false;
+  function stopGoogle() {
     clearTimeout(restartTimer);
-    if (rec) { try { rec.stop(); } catch (e) {} }
-    if (wakeLock) { wakeLock.release().catch(() => {}); }
-    setStatus('หยุดฟังแล้ว');
+    const r = rec;
+    rec = null;
+    if (r) { try { r.abort(); } catch (e) {} }
   }
 
-  toggle.onclick = () => {
-    if (wantListening) { stop(); return; }
+  // ---------- โหมดออฟไลน์: Paxa PoopeyASR ในเครื่อง ----------
+  let paxa = null;        // Promise<Recognizer>
+  let listening = null;   // ผลของ model.listen()
+  let offlineRun = 0;     // นับรอบ กันผลจากรอบเก่ามาปนรอบใหม่
+  let lineFrom = 0;       // พยางค์แรกของบรรทัดที่ยังไม่ขึ้นเป็นบรรทัดถาวร
+  let tidy = null;
+  const PAUSE_S = 1.0;    // เงียบนานเท่านี้ขึ้นบรรทัดใหม่
+  const MAX_LINE_S = 12;  // บรรทัดยาวเกินนี้ ตัดที่จุดเว้นยาวที่สุด
+
+  function loadPaxa() {
+    if (!paxa) {
+      paxa = Promise.all([import(PAXA + 'index.js'), import(PAXA + 'subtitles.js')])
+        .then(([lib, sub]) => { tidy = sub.tidy; return lib.load(); })
+        .catch((e) => { paxa = null; throw e; });
+    }
+    return paxa;
+  }
+
+  // พยางค์ที่ถอดแล้ว -> บรรทัด: ตัดเมื่อเงียบนาน หรือบรรทัดยาวเกิน
+  function showOffline(result) {
+    const syl = tidy(result.syllables);
+    const gap = (i) => Math.max(0, syl[i].start - syl[i - 1].end) + Math.max(0, syl[i].end - syl[i].start - 0.35);
+    const join = (a, b) => syl.slice(a, b).map((s) => s.text).join('');
+    if (lineFrom > syl.length) lineFrom = syl.length;
+    // พยางค์สุดท้ายยังอาจถูกจัดใหม่ จึงตัดบรรทัดได้ไม่เกินพยางค์ก่อนสุดท้าย
+    for (let i = lineFrom + 1; i < syl.length - 1; i++) {
+      let cut = -1;
+      if (gap(i) >= PAUSE_S) cut = i;
+      else if (syl[i].end - syl[lineFrom].start > MAX_LINE_S) {
+        cut = lineFrom + 1;
+        for (let j = lineFrom + 2; j <= i; j++) if (gap(j) > gap(cut)) cut = j;
+      }
+      if (cut > lineFrom) {
+        addLine(join(lineFrom, cut));
+        lineFrom = cut;
+        i = cut;
+      }
+    }
+    setInterim(join(lineFrom, syl.length));
+  }
+
+  async function startOffline() {
+    engine = 'offline';
+    const run = ++offlineRun;
+    lineFrom = 0;
+    setStatus('กำลังเตรียมโหมดออฟไลน์…');
+    try {
+      const model = await loadPaxa();
+      if (run !== offlineRun || engine !== 'offline') return;
+      const l = await model.listen({
+        boost: BOOST.length ? BOOST : undefined,
+        onResult: (result) => { if (run === offlineRun) showOffline(result); },
+        onError: () => {
+          if (run !== offlineRun) return;
+          listening = null;
+          flushInterim();
+          setStatus('ไมโครโฟนหรือโมเดลขัดข้อง กำลังลองใหม่…', 'error');
+          setTimeout(() => { if (run === offlineRun && engine === 'offline') startOffline(); }, 2000);
+        },
+      });
+      if (run !== offlineRun || engine !== 'offline') { l.stop().catch(() => {}); return; }
+      listening = l;
+      setStatus('กำลังฟัง (ออฟไลน์)…', 'listening');
+    } catch (e) {
+      if (run !== offlineRun) return;
+      engine = null;
+      if (e && e.name === 'NotAllowedError') {
+        wantListening = false;
+        setStatus('ยังไม่ได้อนุญาตให้ใช้ไมโครโฟน — อนุญาตในการตั้งค่าเบราว์เซอร์แล้วแตะ “เริ่มฟัง” อีกครั้ง', 'error');
+      } else if (!navigator.onLine && !offlineReady) {
+        wantListening = false;
+        setStatus('ยังไม่ได้ดาวน์โหลดโหมดออฟไลน์ — ต่อเน็ตแล้วเปิดหน้านี้ใหม่ 1 ครั้ง', 'error');
+      } else {
+        wantListening = false;
+        setStatus('เปิดโหมดออฟไลน์ไม่ได้ — แตะ “เริ่มฟัง” อีกครั้ง', 'error');
+      }
+      console.error(e);
+    }
+  }
+
+  async function stopOffline() {
+    offlineRun++;
+    const l = listening;
+    listening = null;
+    if (!l) return;
+    try {
+      showOffline(await l.stop());
+    } catch (e) {}
+  }
+
+  // ดาวน์โหลดโมเดลเก็บไว้ล่วงหน้า (ครั้งแรกครั้งเดียว ~57 MB) จะได้ใช้ได้ทันทีเมื่อเน็ตหลุด
+  let offlineReady = false;
+  async function prefetchOffline() {
+    try {
+      const { fetchModel } = await import(PAXA + 'fetch.js');
+      await fetchModel(undefined, (loaded, total) => {
+        if (total) offlineEl.textContent = 'โหลดโหมดออฟไลน์ ' + Math.floor(loaded * 100 / total) + '%';
+      });
+      offlineReady = true;
+      offlineEl.textContent = 'ออฟไลน์พร้อม ✓';
+    } catch (e) {
+      offlineEl.textContent = navigator.onLine ? 'โหลดโหมดออฟไลน์ไม่สำเร็จ' : 'ยังไม่มีโหมดออฟไลน์';
+    }
+  }
+
+  // ---------- ปุ่มเริ่ม/หยุด ----------
+  toggle.onclick = async () => {
+    if (wantListening) {
+      wantListening = false;
+      await stopEngine();
+      if (wakeLock) wakeLock.release().catch(() => {});
+      setStatus('หยุดฟังแล้ว');
+      return;
+    }
     wantListening = true;
     quickEnds = 0;
     setStatus('กำลังเริ่ม…');
     keepAwake();
-    start();
+    if (pickEngine() === 'google') startGoogle(); else startOffline();
   };
 
+  if (!window.isSecureContext) {
+    setStatus('ต้องเปิดหน้านี้ผ่าน https:// จึงจะใช้ไมโครโฟนได้', 'error');
+  }
+  if ('serviceWorker' in navigator && window.isSecureContext) {
+    navigator.serviceWorker.register('sw.js').catch(() => {});
+  }
+
+  showMode();
   applySize();
+  setTimeout(prefetchOffline, 1500);
 })();
 </script>
 </body>
