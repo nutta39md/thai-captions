@@ -91,10 +91,25 @@
   #toggle { flex: 1; background: var(--accent); color: #1a1a1a; }
   body.listening #toggle { background: #2c3138; color: var(--text); }
   #mode { font-size: 18px; line-height: 1.2; white-space: pre-line; }
+  #full { font-size: 26px; }
+  #full[hidden] { display: none; }
+  /* จอแคบ เช่น มือถือตั้ง: ปุ่มเริ่มฟังแถวบน ปุ่มอื่นแถวล่าง */
   @media (max-width: 560px) {
-    #bar { gap: 6px; padding-left: 8px; padding-right: 8px; }
-    button { padding: 0 10px; min-width: 52px; font-size: 19px; }
+    #bar { flex-wrap: wrap; gap: 6px; padding-left: 8px; padding-right: 8px; }
+    #toggle { flex-basis: 100%; min-height: 56px; }
+    button { flex: 1; padding: 0 6px; min-width: 0; min-height: 52px; font-size: 19px; }
     #mode { font-size: 15px; }
+  }
+  /* จอแนวนอนที่เตี้ย เช่น มือถือตะแคง: ย่อแถบบนและล่างให้เหลือที่ให้ตัวหนังสือ */
+  @media (orientation: landscape) and (max-height: 600px) {
+    #status { padding: 4px 16px; padding-top: max(4px, env(safe-area-inset-top)); font-size: 14px; }
+    #dot { width: 10px; height: 10px; }
+    #offline { font-size: 12px; }
+    #transcript { padding-top: 4px; padding-bottom: 12px; }
+    #bar { gap: 8px; padding: 6px 12px; padding-bottom: max(6px, env(safe-area-inset-bottom)); }
+    button { min-height: 44px; min-width: 52px; font-size: 18px; padding: 0 14px; border-radius: 10px; }
+    #mode { font-size: 14px; white-space: normal; }
+    #full { font-size: 22px; }
   }
 </style>
 </head>
@@ -113,6 +128,7 @@
     <button id="smaller" aria-label="ตัวหนังสือเล็กลง">ก−</button>
     <button id="bigger" aria-label="ตัวหนังสือใหญ่ขึ้น">ก+</button>
     <button id="clear">ล้าง</button>
+    <button id="full" aria-label="เต็มจอ" hidden>⛶</button>
   </div>
 
 <script>
@@ -172,6 +188,31 @@
     setInterim('');
     hint.hidden = false;
   };
+
+  // ---------- เต็มจอ ----------
+  // iPhone ไม่รองรับ จึงซ่อนปุ่มไว้ (ใช้ "เพิ่มลงในหน้าจอโฮม" แทน)
+  const fullBtn = $('full');
+  const root = document.documentElement;
+  const fsElement = () => document.fullscreenElement || document.webkitFullscreenElement;
+  if (document.fullscreenEnabled || document.webkitFullscreenEnabled) {
+    fullBtn.hidden = false;
+    const showFull = () => {
+      const on = !!fsElement();
+      fullBtn.textContent = on ? '✕' : '⛶';
+      fullBtn.setAttribute('aria-label', on ? 'ออกจากเต็มจอ' : 'เต็มจอ');
+    };
+    fullBtn.onclick = () => {
+      try {
+        if (fsElement()) (document.exitFullscreen || document.webkitExitFullscreen).call(document);
+        else {
+          const p = (root.requestFullscreen || root.webkitRequestFullscreen).call(root, { navigationUI: 'hide' });
+          if (p && p.catch) p.catch(() => {});
+        }
+      } catch (e) {}
+    };
+    document.addEventListener('fullscreenchange', showFull);
+    document.addEventListener('webkitfullscreenchange', showFull);
+  }
 
   let wantListening = false;
   let engine = null; // 'google' | 'offline' ระหว่างฟัง
